@@ -3,6 +3,7 @@ torch
 torchvision
 torchaudio
 ruaccent==1.5.8.3
+razdel
 transformers==4.29.2
 tokenizers==0.13.3
 onnxruntime-gpu[cuda,cudnn]

@@ -1,5 +1,6 @@
 import re
 
+from razdel import sentenize
 from ruaccent import RUAccent
 
 # ================= НАСТРОЙКИ =================
@@ -18,7 +19,7 @@ CUSTOM_ACCENTS = {
     'Чамча': 'Чамч+а'
 }
 CURLY_FILE='input/notes/notes_curly.txt'  # Сноски вида {1}
-SQUARE_FILE='input/notes/notes_square.txt' # Примечания вида [1]
+SQUARE_FILE= 'temp/notes_square.txt'  # Примечания вида [1]
 
 
 # =============================================
@@ -209,19 +210,41 @@ def finalize_short_headings(text, max_words=8, max_chars=80):
     return '\n'.join(result)
 
 
-def merge_notes(text, notes_dict, prefix):
-    """Вставляет текст сносок вместо маркеров"""
-    for num, note_text in notes_dict.items():
-        # Экранируем скобки для regex
-        if prefix == 'curly':
-            marker = r'\{' + num + r'\}'
-        else:
-            marker = r'\[' + num + r'\]'
+MARKER_RE = re.compile(r'\{(\d+)\}|\[(\d+)\]')
 
-        # Вставка с префиксом для смены интонации
-        replacement = f" ({'Примечание. ' if prefix == 'curly' else 'Справка. '}: {note_text}) "
-        text = re.sub(marker, replacement, text)
-    return text
+
+def _format_note(kind, note_text):
+    """Оформляет сноску для озвучки с гарантированной точкой на конце."""
+    text = note_text.strip()
+    if not re.search(r'[.!?…]$', text):
+        text += '.'
+    prefix = 'Примечание' if kind == 'curly' else 'Справка'
+    return f"{prefix}: {text}"
+
+
+def merge_notes(text, curly_notes, square_notes):
+    """Выносит сноски {n}/[n] после конца содержащего их предложения."""
+    result = []
+    for sentence in sentenize(text):
+        pending = []
+
+        def replace_marker(match):
+            if match.group(1) is not None:
+                note_text = curly_notes.get(match.group(1))
+                kind = 'curly'
+            else:
+                note_text = square_notes.get(match.group(2))
+                kind = 'square'
+            if note_text is None:
+                return match.group(0)
+            pending.append((kind, note_text))
+            return ''
+
+        cleaned = MARKER_RE.sub(replace_marker, sentence.text)
+        result.append(cleaned.strip())
+        result.extend(_format_note(kind, note) for kind, note in pending)
+
+    return ' '.join(part for part in result if part)
 
 
 def split_text_chunks(text, max_len=170):
@@ -349,8 +372,7 @@ def prepare_file(input_path, output_path):
     print("🔗 Обработка сносок...")
     notes_c = load_notes(CURLY_FILE)
     notes_s = load_notes(SQUARE_FILE)
-    text = merge_notes(text, notes_c, 'curly')
-    text = merge_notes(text, notes_s, 'square')
+    text = merge_notes(text, notes_c, notes_s)
 
     print("🔢 Преобразование чисел в текст...")
     text = normalize_numbers(text)
