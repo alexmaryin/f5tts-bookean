@@ -1,7 +1,10 @@
 import re
+from pathlib import Path
 
 from razdel import sentenize
 from ruaccent import RUAccent
+
+BASE_DIR = Path(__file__).resolve().parent
 
 # ================= НАСТРОЙКИ =================
 # Модель ruaccent: 'tiny' (быстро, ~512МБ ОЗУ) или 'turbo3.1' (качественнее, ~2ГБ ОЗУ)
@@ -9,17 +12,19 @@ ACCENT_MODEL = 'turbo3.1'
 USE_DICT = True  # Использовать словарь для точности
 
 # Словарь замен для специфических слов (формат: {'слово': 'сл+ово'})
+# Ключи должны быть в нижнем регистре: ruaccent ищет их через word.lower().
 CUSTOM_ACCENTS = {
     # Пример: {'замок': 'з+амок'}  # если контекст требует
-    'Мэриан': 'М+эриан',
-    'Уиггинс': 'У+иггинс',
-    'Джабраил': 'Джабра+ил',
-    'Фаришта': 'Фар+ишта',
-    'Саладин': 'Салад+ин',
-    'Чамча': 'Чамч+а'
+    'мэриан': 'М+эриан',
+    'уиггинс': 'У+иггинс',
+    'джабраил': 'Джабра+ил',
+    'фаришта': 'Фар+ишта',
+    'саладин': 'Салад+ин',
+    'чамча': 'Чамч+а',
 }
-CURLY_FILE='input/notes/notes_curly.txt'  # Сноски вида {1}
-SQUARE_FILE= 'temp/notes_square.txt'  # Примечания вида [1]
+CURLY_FILE = BASE_DIR / 'input' / 'notes' / 'notes_curly.txt'  # Сноски вида {1}
+SQUARE_FILE = BASE_DIR / 'input' / 'notes' / 'notes_square.txt'  # Примечания вида [1]
+LEGACY_SQUARE_FILE = BASE_DIR / 'temp' / 'notes_square.txt'  # Старое расположение
 
 
 # =============================================
@@ -74,33 +79,82 @@ SCALES = (
     (('тысяча', 'тысячи', 'тысяч'), True),
     (('миллион', 'миллиона', 'миллионов'), False),
     (('миллиард', 'миллиарда', 'миллиардов'), False),
+    (('триллион', 'триллиона', 'триллионов'), False),
+    (('квадриллион', 'квадриллиона', 'квадриллионов'), False),
+    (('квинтиллион', 'квинтиллиона', 'квинтиллионов'), False),
 )
 
 
-def load_notes(path):
-    """Парсит файл сносок: номер на строке -> текст"""
+def read_text_file(path):
+    """Читает текст с поддержкой UTF-8 (включая BOM) и CP1251."""
+    path = Path(path)
+    for encoding in ('utf-8-sig', 'utf-8', 'cp1251'):
+        try:
+            return path.read_text(encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeDecodeError('unknown', b'', 0, 1, f'Cannot decode {path}')
+
+
+def load_notes(path, known_ids=None):
+    """Парсит файл сносок: номер на строке -> текст.
+
+    known_ids (если передан) помогает отличить настоящие номера сносок от
+    числовых строк внутри текста сноски.
+    """
     notes = {}
     current_id = None
     current_text = []
+    previous_blank = True
+    path = Path(path)
+    known_ids = {str(item) for item in known_ids} if known_ids is not None else None
+
+    def is_note_id(stripped, last_id):
+        if not stripped.isdigit():
+            return False
+        if known_ids is not None and stripped in known_ids:
+            return True
+        if last_id is None or previous_blank:
+            return True
+        try:
+            candidate = int(stripped)
+            last = int(last_id)
+        except ValueError:
+            return False
+        # Даже без маркеров считаем строку номером только при небольшом
+        # возрастании, чтобы годы/числа в тексте сноски не ломали разбор.
+        return 0 < candidate <= last + 100
+
+    def save_current():
+        if current_id and current_text:
+            clean = re.sub(r'\s+', ' ', ' '.join(current_text))
+            notes[current_id] = clean
 
     try:
-        with open(path, 'r', encoding='utf-8') as f:
-            for line in f:
-                stripped = line.strip()
-                if stripped.isdigit():
-                    if current_id and current_text:
-                        clean = re.sub(r'\s+', ' ', ' '.join(current_text))
-                        notes[current_id] = clean
-                    current_id = stripped
-                    current_text = []
-                elif stripped and current_id:
-                    current_text.append(stripped)
-            # Последняя запись
-            if current_id and current_text:
-                clean = re.sub(r'\s+', ' ', ' '.join(current_text))
-                notes[current_id] = clean
+        text = read_text_file(path)
     except FileNotFoundError:
         print(f"⚠ Файл {path} не найден")
+        return notes
+    except OSError as error:
+        print(f"⚠ Не удалось прочитать файл {path}: {error}")
+        return notes
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if is_note_id(stripped, current_id):
+            save_current()
+            current_id = stripped
+            current_text = []
+            previous_blank = False
+        elif stripped:
+            if current_id is not None:
+                current_text.append(stripped)
+            previous_blank = False
+        else:
+            previous_blank = True
+
+    # Последняя запись
+    save_current()
     return notes
 
 
@@ -148,11 +202,16 @@ def number_to_words(number):
     if number < 0:
         return f"минус {number_to_words(abs(number))}"
 
+    original = number
     words = []
     chunks = []
     while number:
         chunks.append(number % 1000)
         number //= 1000
+
+    if len(chunks) - 1 > len(SCALES):
+        # Экзотически огромные числа читаем по цифрам, чтобы не падать.
+        return ' '.join(UNITS[int(digit)] for digit in str(original))
 
     for index in range(len(chunks) - 1, -1, -1):
         chunk = chunks[index]
@@ -178,8 +237,24 @@ def normalize_number_ranges(text):
     return re.sub(r'(?<!\d)(\d{1,4})\s*[–—-]\s*(\d{1,4})(?!\d)', replace_range, text)
 
 
+def normalize_decimals(text):
+    def replace_decimal(match):
+        sign, left, right = match.groups()
+        fractional = ' '.join(UNITS[int(digit)] for digit in right)
+        words = f"{number_to_words(int(left))} запятая {fractional}"
+        return f"минус {words}" if sign else words
+
+    return re.sub(r'(?<![\w.,])(-?)(\d+)[.,](\d+)(?![.,]?\d)', replace_decimal, text)
+
+
 def normalize_numbers(text):
+    text = normalize_decimals(text)
     text = normalize_number_ranges(text)
+
+    def replace_negative(match):
+        return f"минус {number_to_words(match.group(1))}"
+
+    text = re.sub(r'(?<![\w\d])-(\d+)(?![\w+])', replace_negative, text)
     return re.sub(r'(?<![\w+])\d+(?![\w+])', lambda match: number_to_words(match.group(0)), text)
 
 
@@ -236,7 +311,8 @@ def merge_notes(text, curly_notes, square_notes):
                 note_text = square_notes.get(match.group(2))
                 kind = 'square'
             if note_text is None:
-                return match.group(0)
+                print(f"⚠ Сноска для маркера {match.group(0)} не найдена — маркер удалён.")
+                return ''
             pending.append((kind, note_text))
             return ''
 
@@ -257,10 +333,10 @@ def split_text_chunks(text, max_len=170):
 
     def normalize_chunk(chunk):
         chunk = re.sub(r'\s+', ' ', chunk).strip()
-        chunk = re.sub(r'\s+([,.!?;:])', r'\1', chunk)
-        chunk = re.sub(r'([,;:])(?=[^\s)\]])', r'\1 ', chunk)
-        chunk = re.sub(r'([!?])(?=[^\s)\]])', r'\1 ', chunk)
-        chunk = re.sub(r'\.(?=[^\s.\)\]])', '. ', chunk)
+        chunk = re.sub(r'\s+([,.;:!?…)\]])', r'\1', chunk)
+        # Пробел после запятой/точки с запятой/двоеточия ставим только перед
+        # обычным символом: не разрываем повторы пунктуации и десятичные дроби.
+        chunk = re.sub(r'([,;:])(?=[^\s)\].,;:!?…\d])', r'\1 ', chunk)
         chunk = re.sub(r'([(\[])\s+', r'\1', chunk)
         chunk = re.sub(r'\s+([)\]])', r'\1', chunk)
         return chunk
@@ -300,11 +376,11 @@ def split_text_chunks(text, max_len=170):
 
         return [chunk]
 
-    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
     result = []
-    for sentence in sentences:
-        if sentence.strip():
-            result.extend(split_chunk(sentence))
+    for sentence in sentenize(text.strip()):
+        sentence_text = sentence.text.strip()
+        if sentence_text:
+            result.extend(split_chunk(sentence_text))
 
     return result
 
@@ -345,33 +421,64 @@ def finalize_text_for_tts(text):
     # Множественные пробелы -> один
     text = re.sub(r'\s{2,}', ' ', text)
     # Пробел перед точкой, запятой и т.д. убираем
-    text = re.sub(r'\s+([.,;:!?)])', r'\1', text)
-    # После точки/запятой и т.д. должен быть пробел (если его нет и это не конец строки)
-    text = re.sub(r'([.,;:!?)])([^\s\)])', r'\1 \2', text)
+    text = re.sub(r'\s+([.,;:!?…)])', r'\1', text)
+    # После пунктуации пробел ставим только перед обычным символом, не разрывая
+    # комбинированные знаки (?!, !!!, ...) и десятичные дроби.
+    text = re.sub(r'([,;:!?…])(?=[^\s)\].,;:!?…\d])', r'\1 ', text)
+    # Точка между предложениями: добавляем пробел перед заглавной буквой,
+    # не затрагивая сокращения/инициалы вроде «т.д.» и «И.И.».
+    text = re.sub(r'(?<=[а-яё0-9])\.(?=[А-ЯЁA-Z])', '. ', text)
 
-    # 5. Чистим двойную пунктуацию: ",." -> ".", ". ." -> "." и т.п.
+    # 5. Чистим двойную пунктуацию, не ломая многоточие.
     # Заменяем ",." или ".," на одну точку
     text = re.sub(r',\s*\.', '.', text)
     text = re.sub(r'\.\s*,', '.', text)
-    # Двойные точки -> одна
-    text = re.sub(r'\.\s*\.', '.', text)
     # Убираем пробелы в начале и конце
     text = text.strip()
 
     return text
 
 
+_ACCENTIZER = None
+_ACCENTIZER_INITIALIZED = False
+
+
+def get_accentizer():
+    """Ленивая загрузка RUAccent один раз на процесс."""
+    global _ACCENTIZER, _ACCENTIZER_INITIALIZED
+    if _ACCENTIZER_INITIALIZED:
+        return _ACCENTIZER
+
+    _ACCENTIZER_INITIALIZED = True
+    try:
+        accentizer = RUAccent()
+        accentizer.load(
+            omograph_model_size=ACCENT_MODEL,
+            use_dictionary=USE_DICT,
+            custom_dict=CUSTOM_ACCENTS,
+            device='CUDA',
+            tiny_mode=False
+        )
+        _ACCENTIZER = accentizer
+    except Exception as e:
+        print(f"❌ Ошибка ruaccent: {e}")
+        print("⚠ Продолжаем без ударений!")
+    return _ACCENTIZER
+
+
 def prepare_file(input_path, output_path):
     print("📥 Чтение файла...")
-    with open(input_path, 'r', encoding='utf-8') as f:
-        text = f.read()
+    text = read_text_file(input_path)
 
     print("🧾 Нормализация коротких заголовков...")
     text = finalize_short_headings(text)
 
     print("🔗 Обработка сносок...")
-    notes_c = load_notes(CURLY_FILE)
-    notes_s = load_notes(SQUARE_FILE)
+    curly_ids = {m.group(1) for m in MARKER_RE.finditer(text) if m.group(1) is not None}
+    square_ids = {m.group(2) for m in MARKER_RE.finditer(text) if m.group(2) is not None}
+    notes_c = load_notes(CURLY_FILE, known_ids=curly_ids)
+    square_path = SQUARE_FILE if Path(SQUARE_FILE).exists() else LEGACY_SQUARE_FILE
+    notes_s = load_notes(square_path, known_ids=square_ids)
     text = merge_notes(text, notes_c, notes_s)
 
     print("🔢 Преобразование чисел в текст...")
@@ -382,15 +489,8 @@ def prepare_file(input_path, output_path):
     text = ' '.join(chunks)
 
     print(f"🗣 Расстановка ударений (модель: {ACCENT_MODEL})...")
-    try:
-        accentizer = RUAccent()
-        accentizer.load(
-            omograph_model_size=ACCENT_MODEL,
-            use_dictionary=USE_DICT,
-            custom_dict=CUSTOM_ACCENTS,
-            device='CUDA',
-            tiny_mode=False
-        )
+    accentizer = get_accentizer()
+    if accentizer is not None:
         processed_chunks = []
         for index, chunk in enumerate(chunks, 1):
             if not chunk.strip():
@@ -402,14 +502,13 @@ def prepare_file(input_path, output_path):
                 print(f"🧩 Проблемный чанк: {chunk}")
                 processed_chunks.append(chunk)
         text = ' '.join(processed_chunks)
-    except Exception as e:
-        print(f"❌ Ошибка ruaccent: {e}")
-        print("⚠ Продолжаем без ударений!")
 
     print("✨ Финализация текста для TTS...")
     text = finalize_text_for_tts(text)
 
     print("💾 Сохранение...")
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(text)
 

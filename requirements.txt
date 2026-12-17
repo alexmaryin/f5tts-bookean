@@ -1,17 +1,18 @@
---index-url https://download.pytorch.org/whl/cu128
-torch
-torchvision
-torchaudio
-ruaccent==1.5.8.3
-razdel
-transformers==4.29.2
-tokenizers==0.13.3
-onnxruntime-gpu[cuda,cudnn]
-hf_xet
-f5-tts>=1.1.7
-soundfile>=0.13.1
-cached-path>=1.7.3
-ffmpeg
-pydub
-numpy
-tqdm
+# PyTorch CUDA wheels live in a separate index; keep PyPI available for the rest.
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+torchaudio==2.11.0+cu128
+ruaccent==1.6.0
+razdel==0.5.0
+transformers==5.20.2
+tokenizers==0.23.3
+onnxruntime-gpu[cuda,cudnn]==1.23.2
+hf_xet==1.8.2
+f5-tts==1.2.0
+soundfile==0.14.0
+cached-path==1.8.10
+pydub==0.25.1
+numpy==1.26.4
+tqdm==4.70.2
