@@ -5,6 +5,7 @@ import argparse
 import os
 import sys
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 
 # На Windows FFmpeg должен быть доступен и для DLL, и для subprocess (pydub).
@@ -26,14 +27,15 @@ import torchaudio
 from cached_path import cached_path
 from f5_tts.infer.utils_infer import (
     chunk_text,
-    infer_batch_process,
+    hop_length,
     load_model,
     load_vocoder,
     preprocess_ref_audio_text,
+    target_rms,
     target_sample_rate,
 )
 from f5_tts.model import DiT
-from f5_tts.model.utils import seed_everything
+from f5_tts.model.utils import convert_char_to_pinyin, seed_everything
 from tqdm import tqdm
 
 from prepare import prepare_file
@@ -111,7 +113,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Пропускать файлы, для которых уже существует непустой выходной WAV",
     )
-    parser.add_argument("--nfe-step", type=int, default=64, help="Количество шагов сэмплирования")
+    parser.add_argument("--nfe-step", type=int, default=32, help="Количество шагов сэмплирования")
     parser.add_argument("--speed", type=float, default=1.0, help="Скорость речи")
     parser.add_argument("--cross-fade", type=float, default=0.15, help="Cross-fade между чанками, сек")
     return parser.parse_args(argv)
@@ -176,49 +178,125 @@ def _combine_waves(generated_waves, cross_fade_duration: float, sample_rate: int
     return final_wave[:pos]
 
 
-def infer_process_sequential(
-        ref_audio: str,
-        ref_text: str,
+@dataclass
+class ReferenceContext:
+    ref_text: str
+    ref_audio_len: int
+    duration_sec: float
+    cond_mel: torch.Tensor
+    output_scale: float
+
+
+def prepare_reference_context(
+    ref_audio: str,
+    ref_text: str,
+    model_obj,
+    device: str = DEVICE,
+) -> ReferenceContext:
+    audio, sr = torchaudio.load(ref_audio)
+    if audio.shape[0] > 1:
+        audio = torch.mean(audio, dim=0, keepdim=True)
+    duration_sec = audio.shape[-1] / sr
+
+    rms = torch.sqrt(torch.mean(torch.square(audio)))
+    output_scale = 1.0
+    if rms < target_rms:
+        output_scale = float((rms / target_rms).item())
+        audio = audio * target_rms / rms
+    if sr != target_sample_rate:
+        resampler = torchaudio.transforms.Resample(sr, target_sample_rate)
+        audio = resampler(audio)
+    audio = audio.to(device)
+
+    with torch.inference_mode():
+        cond_mel = model_obj.mel_spec(audio)
+        cond_mel = cond_mel.permute(0, 2, 1)
+
+    return ReferenceContext(
+        ref_text=ref_text,
+        ref_audio_len=audio.shape[-1] // hop_length,
+        duration_sec=duration_sec,
+        cond_mel=cond_mel,
+        output_scale=output_scale,
+    )
+
+
+def _infer_chunk(
+    ref_context: ReferenceContext,
+    gen_text: str,
+    model_obj,
+    vocoder,
+    nfe_step: int = 32,
+    speed: float = 1.0,
+) -> np.ndarray:
+    text_list = [f"{ref_context.ref_text}{gen_text}"]
+    final_text_list = convert_char_to_pinyin(text_list)
+
+    ref_audio_len = ref_context.ref_audio_len
+    ref_text_len = len(ref_context.ref_text.encode("utf-8"))
+    local_speed = speed
+    if len(gen_text.encode("utf-8")) < 10:
+        local_speed = speed * 0.3
+    gen_text_len = len(gen_text.encode("utf-8"))
+    duration = ref_audio_len + int(ref_audio_len / ref_text_len * gen_text_len / local_speed)
+
+    with torch.inference_mode():
+        generated, _ = model_obj.sample(
+            cond=ref_context.cond_mel,
+            text=final_text_list,
+            duration=duration,
+            steps=nfe_step,
+            cfg_strength=2.0,
+            sway_sampling_coef=-1,
+        )
+        generated = generated.to(torch.float32)
+        generated = generated[:, ref_audio_len:, :]
+        generated = generated.permute(0, 2, 1)
+        generated_wave = vocoder.decode(generated)
+        if ref_context.output_scale != 1.0:
+            generated_wave = generated_wave * ref_context.output_scale
+        return generated_wave.squeeze().cpu().numpy()
+
+
+def infer_process(
+        ref_context: ReferenceContext,
         gen_text: str,
         model_obj,
         vocoder,
         cross_fade_duration: float = 0.15,
-        nfe_step: int = 64,
+        nfe_step: int = 32,
         speed: float = 1.0,
-        device: str = DEVICE,
-):
-    audio, sr = torchaudio.load(ref_audio)
-    duration = audio.shape[-1] / sr
-    max_chars = max(50, int(len(ref_text.encode("utf-8")) / duration * (22 - duration) * speed))
+) -> tuple[np.ndarray | None, int, bool]:
+    max_chars = max(
+        50,
+        int(
+            len(ref_context.ref_text.encode("utf-8"))
+            / ref_context.duration_sec
+            * (22 - ref_context.duration_sec)
+            * speed
+        ),
+    )
     gen_text_batches = chunk_text(gen_text, max_chars=max_chars)
 
-    print(f"Генерация аудио в {len(gen_text_batches)} батчах...")
+    print(f"Генерация аудио в {len(gen_text_batches)} чанках...")
 
     generated_waves = []
     sample_rate = target_sample_rate
     interrupted = False
-    progress_bar = tqdm(gen_text_batches, desc="Генерация", unit="батч")
+    progress_bar = tqdm(gen_text_batches, desc="Генерация", unit="чанк")
 
     try:
-        for batch_index, gen_text_batch in enumerate(progress_bar, start=1):
-            wav, sr_out, _ = next(
-                infer_batch_process(
-                    (audio, sr),
-                    ref_text,
-                    [gen_text_batch],
-                    model_obj,
-                    vocoder,
-                    progress=None,
-                    cross_fade_duration=0.0,
-                    nfe_step=nfe_step,
-                    speed=speed,
-                    device=device,
-                )
+        for chunk_index, gen_text_batch in enumerate(progress_bar, start=1):
+            wav = _infer_chunk(
+                ref_context,
+                gen_text_batch,
+                model_obj,
+                vocoder,
+                nfe_step=nfe_step,
+                speed=speed,
             )
-            sample_rate = sr_out
-            progress_bar.set_postfix_str(f"chunk={batch_index}/{len(gen_text_batches)}")
-            if wav is not None:
-                generated_waves.append(wav)
+            generated_waves.append(wav)
+            progress_bar.set_postfix_str(f"chunk={chunk_index}/{len(gen_text_batches)}")
     except KeyboardInterrupt:
         interrupted = True
         print("\n⚠ Генерация прервана пользователем.")
@@ -235,11 +313,10 @@ def infer_process_sequential(
 def process_text_file(
         txt_path: Path,
         output_path: Path,
-        ref_file: str,
-        ref_text: str,
+        ref_context: ReferenceContext,
         model_obj,
         vocoder,
-        nfe_step: int = 64,
+        nfe_step: int = 32,
         speed: float = 1.0,
         cross_fade_duration: float = 0.15,
 ) -> bool:
@@ -256,16 +333,14 @@ def process_text_file(
             print("Пропущено: файл пустой.")
             return False
 
-        wav, sr, interrupted = infer_process_sequential(
-            ref_file,
-            ref_text,
+        wav, sr, interrupted = infer_process(
+            ref_context,
             raw_text,
             model_obj,
             vocoder,
             cross_fade_duration=cross_fade_duration,
             nfe_step=nfe_step,
             speed=speed,
-            device=DEVICE,
         )
 
         if interrupted:
@@ -326,6 +401,10 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"Ошибка подготовки референсного аудио: {error}")
 
     model_obj, vocoder = load_inference_context()
+    try:
+        ref_context = prepare_reference_context(ref_file, ref_text, model_obj)
+    except Exception as error:
+        raise SystemExit(f"Ошибка подготовки референсного аудио: {error}")
 
     success_count = 0
     skipped_files: list[str] = []
@@ -343,8 +422,7 @@ def main(argv: list[str] | None = None) -> None:
             if process_text_file(
                 txt_path,
                 output_path,
-                ref_file,
-                ref_text,
+                ref_context,
                 model_obj,
                 vocoder,
                 nfe_step=args.nfe_step,
